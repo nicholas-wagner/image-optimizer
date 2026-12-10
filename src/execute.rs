@@ -11,6 +11,7 @@ use crate::settings::{self, Settings};
 use crate::tools::ToolPaths;
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder};
+use std::collections::HashSet;
 use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -122,9 +123,11 @@ pub fn recommend_file(
         if cancel.is_cancelled() {
             return Err("Cancelled".to_string());
         }
-        let out_dir = scratch.path.join(encode.label().replace(' ', "-"));
-        fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
-        let outcome = encode_one(tools, settings, src, info, encode, &out_dir, cancel)?;
+        let final_path = scratch
+            .path
+            .join(encode.label().replace(' ', "-"))
+            .join(output_name(src, encode));
+        let outcome = encode_one(tools, settings, src, info, encode, &final_path, cancel)?;
         sizes.push((encode, outcome.output_bytes));
     }
     let decision = model::pick(info.bytes, photo, &sizes, settings.max_file_bytes());
@@ -135,16 +138,23 @@ pub fn recommend_file(
     })
 }
 
-pub fn optimize_file(
+/// `file_name` is one path segment from [`plan_output_names`].
+pub fn output_file_path(output_dir: &Path, file_name: &str) -> Result<PathBuf, String> {
+    bare_file_name(file_name)?;
+    Ok(output_dir.join(file_name))
+}
+
+/// Write to `final_path`. The parent directory is created. An existing file there is replaced.
+pub fn optimize_to(
     tools: &ToolPaths,
     settings: &Settings,
     src: &Path,
     info: &ImageInfo,
     encode: Encode,
-    output_dir: &Path,
+    final_path: &Path,
     cancel: &CancelFlag,
 ) -> Result<OptimizeOutcome, String> {
-    encode_one(tools, settings, src, info, encode, output_dir, cancel)
+    encode_one(tools, settings, src, info, encode, final_path, cancel)
 }
 
 /// Encode WebP in a temp directory and return its size. The file is deleted.
@@ -157,15 +167,17 @@ pub fn measure_webp(
     cancel: &CancelFlag,
 ) -> Result<u64, String> {
     let scratch = Scratch::new("webp-hint")?;
-    let out_dir = scratch.path.join("webp");
-    fs::create_dir_all(&out_dir).map_err(|err| err.to_string())?;
+    let final_path = scratch
+        .path
+        .join("webp")
+        .join(output_name(src, Encode::Webp(mode)));
     let outcome = encode_one(
         tools,
         settings,
         src,
         info,
         Encode::Webp(mode),
-        &out_dir,
+        &final_path,
         cancel,
     )?;
     Ok(outcome.output_bytes)
@@ -177,24 +189,27 @@ fn encode_one(
     src: &Path,
     info: &ImageInfo,
     encode: Encode,
-    output_dir: &Path,
+    final_path: &Path,
     cancel: &CancelFlag,
 ) -> Result<OptimizeOutcome, String> {
     if cancel.is_cancelled() {
         return Err("Cancelled".to_string());
     }
-    fs::create_dir_all(output_dir).map_err(|err| err.to_string())?;
-    let final_path = output_dir.join(output_name(src, encode));
-    refuse_heif_output(&final_path)?;
-    if same_file(src, &final_path) {
+    if let Some(parent) = final_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    refuse_heif_output(final_path)?;
+    if same_file(src, final_path) {
         return Err("Refusing to overwrite the original".to_string());
     }
     let scratch = Scratch::new("encode")?;
-    if let Some(limit) = settings.max_file_bytes() {
+    let mut outcome = if let Some(limit) = settings.max_file_bytes() {
         if final_path.exists() {
-            fs::remove_file(&final_path).map_err(|err| err.to_string())?;
+            fs::remove_file(final_path).map_err(|err| err.to_string())?;
         }
-        return encode_under(
+        encode_under(
             &EncodeJob {
                 tools,
                 settings,
@@ -204,61 +219,64 @@ fn encode_one(
                 scratch: &scratch,
                 cancel,
             },
-            &final_path,
+            final_path,
             limit,
-        );
-    }
-    let mut note = String::new();
-    let input = materialize_input(
-        tools, src, info, settings, encode, &scratch, None, cancel, &mut note,
-    )?;
-    if same_file(src, &final_path) {
-        return Err("Refusing to overwrite the original".to_string());
-    }
-    if final_path.exists() {
-        fs::remove_file(&final_path).map_err(|err| err.to_string())?;
-    }
+        )?
+    } else {
+        let mut note = String::new();
+        let input = materialize_input(
+            tools, src, info, settings, encode, &scratch, None, cancel, &mut note,
+        )?;
+        if same_file(src, final_path) {
+            return Err("Refusing to overwrite the original".to_string());
+        }
+        if final_path.exists() {
+            fs::remove_file(final_path).map_err(|err| err.to_string())?;
+        }
 
-    let mut commands = Vec::new();
-    let output_bytes = match encode {
-        Encode::Jpeg => {
-            let staging = scratch.path.join("jpeg-out");
-            fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
-            let args = commands::jpegoptim_args(settings, &input, &staging);
-            commands.push(display_command(&tools.jpegoptim, &args));
-            run_tool(cancel, &tools.jpegoptim, &args)?;
-            let produced = staging.join(input.file_name().unwrap_or_default());
-            copy_file(
-                if produced.is_file() {
-                    &produced
-                } else {
-                    &input
-                },
-                &final_path,
-            )?
+        let mut commands = Vec::new();
+        let output_bytes = match encode {
+            Encode::Jpeg => {
+                let staging = scratch.path.join("jpeg-out");
+                fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
+                let args = commands::jpegoptim_args(settings, &input, &staging);
+                commands.push(display_command(&tools.jpegoptim, &args));
+                run_tool(cancel, &tools.jpegoptim, &args)?;
+                let produced = staging.join(input.file_name().unwrap_or_default());
+                copy_file(
+                    if produced.is_file() {
+                        &produced
+                    } else {
+                        &input
+                    },
+                    final_path,
+                )?
+            }
+            Encode::Png => {
+                let args = commands::pngcrush_args(settings, &input, final_path);
+                commands.push(display_command(&tools.pngcrush, &args));
+                run_tool(cancel, &tools.pngcrush, &args)?;
+                file_len(final_path)?
+            }
+            Encode::Webp(mode) => {
+                let args = commands::cwebp_args(settings, mode, &input, final_path);
+                commands.push(display_command(&tools.cwebp, &args));
+                run_tool(cancel, &tools.cwebp, &args)?;
+                file_len(final_path)?
+            }
+        };
+        if !final_path.is_file() {
+            return Err(format!("{} did not write an output file", encode.label()));
         }
-        Encode::Png => {
-            let args = commands::pngcrush_args(settings, &input, &final_path);
-            commands.push(display_command(&tools.pngcrush, &args));
-            run_tool(cancel, &tools.pngcrush, &args)?;
-            file_len(&final_path)?
-        }
-        Encode::Webp(mode) => {
-            let args = commands::cwebp_args(settings, mode, &input, &final_path);
-            commands.push(display_command(&tools.cwebp, &args));
-            run_tool(cancel, &tools.cwebp, &args)?;
-            file_len(&final_path)?
+        OptimizeOutcome {
+            output_path: final_path.to_path_buf(),
+            output_bytes,
+            commands,
+            note,
         }
     };
-    if !final_path.is_file() {
-        return Err(format!("{} did not write an output file", encode.label()));
-    }
-    Ok(OptimizeOutcome {
-        output_path: final_path,
-        output_bytes,
-        commands,
-        note,
-    })
+    note_saved_as(&mut outcome.note, src, encode, final_path);
+    Ok(outcome)
 }
 
 /// Stop if a bug keeps producing the same long side.
@@ -733,6 +751,116 @@ pub fn output_name(src: &Path, encode: Encode) -> String {
     format!("{stem}.{}", encode.extension(source_ext))
 }
 
+/// One item in a batch. `encode` is absent when the item writes nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputRequest<'a> {
+    pub src: &'a Path,
+    pub encode: Option<Encode>,
+}
+
+/// The file name [`plan_output_names`] chose for one item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedOutput {
+    /// Name inside the output folder. Absent when the item writes nothing.
+    pub file_name: Option<String>,
+    /// True when `file_name` is not the name this file would have on its own.
+    pub renamed: bool,
+}
+
+/// Names for one batch, in list order, before any worker writes.
+///
+/// The first item keeps the plain name. A later item that would use the same
+/// name gets ` (2)`, then ` (3)`, on the stem. Names already in the output
+/// folder are ignored, so running the same batch again repeats these names
+/// and the workers replace those files.
+///
+/// Comparison ignores ASCII case. On Windows `Photo.jpg` and `photo.jpg` are
+/// one path, and a batch must not overwrite itself there.
+pub fn plan_output_names(items: &[OutputRequest<'_>]) -> Vec<PlannedOutput> {
+    let mut used = HashSet::new();
+    items
+        .iter()
+        .map(|item| plan_one_output(item, &mut used))
+        .collect()
+}
+
+fn plan_one_output(item: &OutputRequest<'_>, used: &mut HashSet<String>) -> PlannedOutput {
+    let Some(encode) = item.encode else {
+        return PlannedOutput {
+            file_name: None,
+            renamed: false,
+        };
+    };
+    let natural = output_name(item.src, encode);
+    let file_name = disambiguate_name(&natural, used);
+    let renamed = file_name != natural;
+    PlannedOutput {
+        file_name: Some(file_name),
+        renamed,
+    }
+}
+
+fn disambiguate_name(natural: &str, used: &mut HashSet<String>) -> String {
+    if reserve_name(natural, used) {
+        return natural.to_string();
+    }
+    let (stem, ext) = split_output_name(natural);
+    let mut n = 2u32;
+    loop {
+        let candidate = numbered_name(stem, ext, n);
+        if reserve_name(&candidate, used) {
+            return candidate;
+        }
+        let Some(next) = n.checked_add(1) else {
+            let fallback = format!("{natural}-{}", used.len());
+            let _ = reserve_name(&fallback, used);
+            return fallback;
+        };
+        n = next;
+    }
+}
+
+fn reserve_name(name: &str, used: &mut HashSet<String>) -> bool {
+    used.insert(name.to_ascii_lowercase())
+}
+
+fn split_output_name(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, ext),
+        _ => (name, ""),
+    }
+}
+
+fn numbered_name(stem: &str, ext: &str, n: u32) -> String {
+    if ext.is_empty() {
+        format!("{stem} ({n})")
+    } else {
+        format!("{stem} ({n}).{ext}")
+    }
+}
+
+fn note_saved_as(note: &mut String, src: &Path, encode: Encode, final_path: &Path) {
+    let Some(actual) = final_path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if actual != output_name(src, encode) {
+        push_note(note, &format!("Saved as {actual}"));
+    }
+}
+
+fn bare_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err("output name must be a file name".to_string());
+    }
+    Ok(())
+}
+
 pub fn effective_encode(
     choice: crate::model::RowChoice,
     recommendation: Option<&Recommendation>,
@@ -942,6 +1070,214 @@ mod tests {
         );
         assert!(refuse_heif_output(Path::new("out.heic")).is_err());
         assert!(refuse_heif_output(Path::new("out.jpg")).is_ok());
+    }
+
+    fn optimize_file(
+        tools: &ToolPaths,
+        settings: &Settings,
+        src: &Path,
+        info: &ImageInfo,
+        encode: Encode,
+        output_dir: &Path,
+        cancel: &CancelFlag,
+    ) -> Result<OptimizeOutcome, String> {
+        let final_path = output_file_path(output_dir, &output_name(src, encode))?;
+        optimize_to(tools, settings, src, info, encode, &final_path, cancel)
+    }
+
+    fn planned_names(items: &[OutputRequest<'_>]) -> Vec<Option<String>> {
+        plan_output_names(items)
+            .into_iter()
+            .map(|item| item.file_name)
+            .collect()
+    }
+
+    #[test]
+    fn heic_and_jpeg_with_the_same_stem_do_not_share_an_output() {
+        let planned = plan_output_names(&[
+            OutputRequest {
+                src: Path::new("IMG_0001.HEIC"),
+                encode: Some(Encode::Jpeg),
+            },
+            OutputRequest {
+                src: Path::new("IMG_0001.JPG"),
+                encode: Some(Encode::Jpeg),
+            },
+        ]);
+        assert_eq!(planned[0].file_name.as_deref(), Some("IMG_0001.jpg"));
+        assert!(!planned[0].renamed);
+        assert_eq!(planned[1].file_name.as_deref(), Some("IMG_0001 (2).jpg"));
+        assert!(planned[1].renamed);
+    }
+
+    #[test]
+    fn the_same_filename_in_two_folders_is_numbered_in_list_order() {
+        let first = Path::new("2024/IMG_0001.jpg");
+        let second = Path::new("2025/IMG_0001.jpg");
+        let third = Path::new("2026/IMG_0001.jpg");
+        let encode = Some(Encode::Jpeg);
+        assert_eq!(
+            planned_names(&[
+                OutputRequest { src: first, encode },
+                OutputRequest {
+                    src: second,
+                    encode
+                },
+                OutputRequest { src: third, encode },
+            ]),
+            vec![
+                Some("IMG_0001.jpg".to_string()),
+                Some("IMG_0001 (2).jpg".to_string()),
+                Some("IMG_0001 (3).jpg".to_string()),
+            ]
+        );
+        // The plain name follows list order, not the folder name.
+        assert_eq!(
+            planned_names(&[
+                OutputRequest { src: third, encode },
+                OutputRequest { src: first, encode },
+            ]),
+            vec![
+                Some("IMG_0001.jpg".to_string()),
+                Some("IMG_0001 (2).jpg".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn png_and_jpeg_that_both_save_as_jpeg_get_distinct_names() {
+        assert_eq!(
+            planned_names(&[
+                OutputRequest {
+                    src: Path::new("photo.png"),
+                    encode: Some(Encode::Jpeg),
+                },
+                OutputRequest {
+                    src: Path::new("photo.jpg"),
+                    encode: Some(Encode::Jpeg),
+                },
+            ]),
+            vec![
+                Some("photo.jpg".to_string()),
+                Some("photo (2).jpg".to_string()),
+            ]
+        );
+        assert_eq!(
+            planned_names(&[
+                OutputRequest {
+                    src: Path::new("photo.png"),
+                    encode: Some(Encode::Png),
+                },
+                OutputRequest {
+                    src: Path::new("photo.jpg"),
+                    encode: Some(Encode::Png),
+                },
+            ]),
+            vec![
+                Some("photo.png".to_string()),
+                Some("photo (2).png".to_string()),
+            ]
+        );
+        assert_eq!(
+            planned_names(&[
+                OutputRequest {
+                    src: Path::new("photo.png"),
+                    encode: Some(Encode::Png),
+                },
+                OutputRequest {
+                    src: Path::new("photo.jpg"),
+                    encode: Some(Encode::Jpeg),
+                },
+            ]),
+            vec![Some("photo.png".to_string()), Some("photo.jpg".to_string()),]
+        );
+    }
+
+    #[test]
+    fn a_skipped_file_does_not_take_a_name() {
+        assert_eq!(
+            planned_names(&[
+                OutputRequest {
+                    src: Path::new("a/photo.jpg"),
+                    encode: Some(Encode::Jpeg),
+                },
+                OutputRequest {
+                    src: Path::new("b/photo.jpg"),
+                    encode: None,
+                },
+                OutputRequest {
+                    src: Path::new("c/photo.jpg"),
+                    encode: Some(Encode::Jpeg),
+                },
+            ]),
+            vec![
+                Some("photo.jpg".to_string()),
+                None,
+                Some("photo (2).jpg".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_that_differ_only_by_case_do_not_share_a_path() {
+        assert_eq!(
+            planned_names(&[
+                OutputRequest {
+                    src: Path::new("Photo.JPG"),
+                    encode: Some(Encode::Jpeg),
+                },
+                OutputRequest {
+                    src: Path::new("photo.jpg"),
+                    encode: Some(Encode::Jpeg),
+                },
+            ]),
+            vec![
+                Some("Photo.jpg".to_string()),
+                Some("photo (2).jpg".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn planning_again_repeats_the_same_names_when_those_files_exist() {
+        let dir = std::env::temp_dir().join(format!("io-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let out = dir.join("optimized");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("IMG_0001.jpg"), b"old").unwrap();
+        fs::write(out.join("IMG_0001 (2).jpg"), b"old").unwrap();
+        fs::write(out.join("IMG_0001 (3).jpg"), b"old").unwrap();
+        let items = [
+            OutputRequest {
+                src: Path::new("2024/IMG_0001.jpg"),
+                encode: Some(Encode::Jpeg),
+            },
+            OutputRequest {
+                src: Path::new("2025/IMG_0001.jpg"),
+                encode: Some(Encode::Jpeg),
+            },
+        ];
+        let once = plan_output_names(&items);
+        let twice = plan_output_names(&items);
+        assert_eq!(once, twice);
+        assert_eq!(once[0].file_name.as_deref(), Some("IMG_0001.jpg"));
+        assert!(!once[0].renamed);
+        assert_eq!(once[1].file_name.as_deref(), Some("IMG_0001 (2).jpg"));
+        assert!(once[1].renamed);
+        assert!(once.iter().all(|item| item
+            .file_name
+            .as_ref()
+            .is_none_or(|name| !name.contains(" (3)"))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_names_cannot_leave_the_folder() {
+        assert!(bare_file_name("IMG_0001 (2).jpg").is_ok());
+        assert!(bare_file_name("../IMG_0001.jpg").is_err());
+        assert!(bare_file_name(r"nested\IMG_0001.jpg").is_err());
+        assert!(bare_file_name("..").is_err());
+        assert!(bare_file_name("").is_err());
     }
 
     fn write_jpeg_fixture(path: &Path, quality: u8) {
@@ -1184,6 +1520,112 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("overwrite"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rerun_replaces_the_same_planned_names() {
+        let Some(tools) = tools() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("io-clash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("2024")).unwrap();
+        fs::create_dir_all(dir.join("2025")).unwrap();
+        let older = dir.join("2024").join("IMG_0001.jpg");
+        let newer = dir.join("2025").join("IMG_0001.jpg");
+        let photo_png = dir.join("photo.png");
+        let photo_jpg = dir.join("photo.jpg");
+        write_jpeg_fixture(&older, 95);
+        write_jpeg_fixture(&newer, 92);
+        write_png_fixture(&photo_png);
+        write_jpeg_fixture(&photo_jpg, 94);
+
+        let sources = [&older, &newer, &photo_png, &photo_jpg];
+        let requests: Vec<_> = sources
+            .iter()
+            .map(|src| OutputRequest {
+                src: src.as_path(),
+                encode: Some(Encode::Jpeg),
+            })
+            .collect();
+        let planned = plan_output_names(&requests);
+        assert_eq!(
+            planned_names(&requests),
+            vec![
+                Some("IMG_0001.jpg".to_string()),
+                Some("IMG_0001 (2).jpg".to_string()),
+                Some("photo.jpg".to_string()),
+                Some("photo (2).jpg".to_string()),
+            ]
+        );
+
+        let out = dir.join("optimized");
+        let settings = Settings::default();
+        let cancel = CancelFlag::new();
+        let mut notes = Vec::new();
+        for (src, plan) in sources.iter().zip(&planned) {
+            let info = analyze::analyze(src).unwrap();
+            let name = plan.file_name.as_deref().unwrap();
+            let outcome = optimize_to(
+                &tools,
+                &settings,
+                src,
+                &info,
+                Encode::Jpeg,
+                &output_file_path(&out, name).unwrap(),
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(outcome.output_path, out.join(name));
+            notes.push(outcome.note);
+        }
+        assert!(
+            !notes[0].contains("Saved as"),
+            "plain name should stay quiet: {}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("Saved as IMG_0001 (2).jpg"),
+            "{}",
+            notes[1]
+        );
+        assert!(notes[3].contains("Saved as photo (2).jpg"), "{}", notes[3]);
+
+        for plan in &planned {
+            fs::write(out.join(plan.file_name.as_deref().unwrap()), b"stale").unwrap();
+        }
+        let again = plan_output_names(&requests);
+        assert_eq!(again, planned);
+        for (src, plan) in sources.iter().zip(&again) {
+            let info = analyze::analyze(src).unwrap();
+            let name = plan.file_name.as_deref().unwrap();
+            optimize_to(
+                &tools,
+                &settings,
+                src,
+                &info,
+                Encode::Jpeg,
+                &output_file_path(&out, name).unwrap(),
+                &cancel,
+            )
+            .unwrap();
+            assert_ne!(fs::read(out.join(name)).unwrap(), b"stale");
+        }
+        let mut written: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            vec![
+                "IMG_0001 (2).jpg".to_string(),
+                "IMG_0001.jpg".to_string(),
+                "photo (2).jpg".to_string(),
+                "photo.jpg".to_string(),
+            ]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

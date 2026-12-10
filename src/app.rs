@@ -8,7 +8,9 @@ use crate::settings::{Preset, Settings};
 use crate::tools::{self, ToolPaths};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -2904,6 +2906,35 @@ fn show_preview_image(ui: &mut egui::Ui, tex: &egui::TextureHandle, max_width: f
     ui.add(egui::Image::new((tex.id(), size * scale)));
 }
 
+struct EncodePlan {
+    encode: Encode,
+    /// Set when Best just compared formats. The row keeps that decision.
+    recommendation: Option<Recommendation>,
+    measured: Option<Vec<(Encode, u64)>>,
+    /// JPEG and PNG choices also time a WebP so the row can mention it.
+    measure_webp: bool,
+}
+
+enum Prepared {
+    Ready(RowPatch),
+    Encode(EncodePlan),
+}
+
+struct PendingWrite {
+    cursor: usize,
+    plan: EncodePlan,
+    file_name: String,
+}
+
+struct JobEnv {
+    gen: u64,
+    tools: ToolPaths,
+    settings: Settings,
+    output_dir: PathBuf,
+    cancel: CancelFlag,
+    tx: Sender<Msg>,
+}
+
 fn run_job(
     gen: u64,
     items: Vec<JobItem>,
@@ -2913,50 +2944,145 @@ fn run_job(
     cancel: CancelFlag,
     tx: Sender<Msg>,
 ) {
+    let env = JobEnv {
+        gen,
+        tools,
+        settings,
+        output_dir,
+        cancel,
+        tx,
+    };
+    let items = Arc::new(items);
+    let plans = prepare_batch(&env, &items);
+    if env.cancel.is_cancelled() {
+        let _ = env.tx.send(Msg::Finished { gen });
+        return;
+    }
+    let requests: Vec<execute::OutputRequest<'_>> = items
+        .iter()
+        .zip(plans.iter())
+        .map(|(item, plan)| execute::OutputRequest {
+            src: item.path.as_path(),
+            encode: plan.as_ref().map(|plan| plan.encode),
+        })
+        .collect();
+    let planned = execute::plan_output_names(&requests);
+    let mut writes = Vec::new();
+    for (cursor, ((item, plan), name)) in items.iter().zip(plans).zip(planned).enumerate() {
+        match (plan, name.file_name) {
+            (Some(plan), Some(file_name)) => writes.push(PendingWrite {
+                cursor,
+                plan,
+                file_name,
+            }),
+            (Some(_), None) => {
+                let _ = env.tx.send(Msg::Row {
+                    gen,
+                    index: item.index,
+                    patch: error_patch("no output name".to_string()),
+                });
+            }
+            (None, _) => {}
+        }
+    }
+    write_batch(&env, &items, writes);
+    let _ = env.tx.send(Msg::Finished { gen });
+}
+
+fn prepare_batch(env: &JobEnv, items: &Arc<Vec<JobItem>>) -> Vec<Option<EncodePlan>> {
     let total = items.len();
-    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let items = std::sync::Arc::new(items);
+    let (plan_tx, plan_rx) = mpsc::channel();
+    let items = Arc::clone(items);
+    let tools = env.tools.clone();
+    let settings = env.settings.clone();
+    let cancel_work = env.cancel.clone();
+    let tx = env.tx.clone();
+    let gen = env.gen;
+    run_workers(total, env.cancel.clone(), move |cursor| {
+        let item = &items[cursor];
+        let _ = tx.send(Msg::WorkingOn {
+            gen,
+            index: item.index,
+            name: file_label(&item.path),
+        });
+        match prepare_item(&tools, &settings, item, &cancel_work) {
+            Prepared::Ready(patch) => {
+                let _ = tx.send(Msg::Row {
+                    gen,
+                    index: item.index,
+                    patch,
+                });
+            }
+            Prepared::Encode(plan) => {
+                let _ = plan_tx.send((cursor, plan));
+            }
+        }
+    });
+    let mut plans = (0..total).map(|_| None).collect::<Vec<_>>();
+    while let Ok((cursor, plan)) = plan_rx.recv() {
+        plans[cursor] = Some(plan);
+    }
+    plans
+}
+
+fn write_batch(env: &JobEnv, items: &Arc<Vec<JobItem>>, writes: Vec<PendingWrite>) {
+    let total = writes.len();
+    let writes = Arc::new(writes);
+    let items = Arc::clone(items);
+    let tools = env.tools.clone();
+    let settings = env.settings.clone();
+    let output_dir = env.output_dir.clone();
+    let cancel_work = env.cancel.clone();
+    let tx = env.tx.clone();
+    let gen = env.gen;
+    run_workers(total, env.cancel.clone(), move |cursor| {
+        let job = &writes[cursor];
+        let item = &items[job.cursor];
+        let _ = tx.send(Msg::WorkingOn {
+            gen,
+            index: item.index,
+            name: file_label(&item.path),
+        });
+        let patch = finish_item(
+            &tools,
+            &settings,
+            item,
+            &job.file_name,
+            &job.plan,
+            &output_dir,
+            &cancel_work,
+        );
+        let _ = tx.send(Msg::Row {
+            gen,
+            index: item.index,
+            patch,
+        });
+    });
+}
+
+fn run_workers(total: usize, cancel: CancelFlag, work: impl Fn(usize) + Send + Sync + 'static) {
+    let work = Arc::new(work);
+    let next = Arc::new(AtomicUsize::new(0));
     let workers = worker_count(total);
     let mut handles = Vec::new();
     for _ in 0..workers {
-        let next = next.clone();
-        let items = items.clone();
-        let tools = tools.clone();
-        let settings = settings.clone();
-        let output_dir = output_dir.clone();
+        let next = Arc::clone(&next);
         let cancel = cancel.clone();
-        let tx = tx.clone();
+        let work = Arc::clone(&work);
         handles.push(thread::spawn(move || loop {
             if cancel.is_cancelled() {
                 break;
             }
-            let cursor = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let cursor = next.fetch_add(1, Ordering::SeqCst);
             if cursor >= total {
                 break;
             }
-            let item = &items[cursor];
-            let name = item
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| item.path.display().to_string());
-            let _ = tx.send(Msg::WorkingOn {
-                gen,
-                index: item.index,
-                name,
-            });
-            let patch = optimize_item(&tools, &settings, item, &output_dir, &cancel);
-            let _ = tx.send(Msg::Row {
-                gen,
-                index: item.index,
-                patch,
-            });
+            work(cursor);
         }));
     }
     for handle in handles {
         let _ = handle.join();
     }
-    let _ = tx.send(Msg::Finished { gen });
 }
 
 fn worker_count(jobs: usize) -> usize {
@@ -2966,17 +3092,16 @@ fn worker_count(jobs: usize) -> usize {
     (cores / 2).clamp(1, 4).min(jobs.max(1))
 }
 
-fn optimize_item(
+fn prepare_item(
     tools: &ToolPaths,
     settings: &Settings,
     item: &JobItem,
-    output_dir: &Path,
     cancel: &CancelFlag,
-) -> RowPatch {
+) -> Prepared {
     if item.choose_best && item.choice == RowChoice::Recommended && item.recommendation.is_none() {
         let rec = match execute::recommend_file(tools, settings, &item.path, &item.info, cancel) {
             Ok(rec) => rec,
-            Err(err) => return error_patch(err),
+            Err(err) => return Prepared::Ready(error_patch(err)),
         };
         let measured = rec.sizes.clone();
         let encode = match rec.decision {
@@ -2989,7 +3114,7 @@ fn optimize_item(
                 } else {
                     "Already small enough".to_string()
                 };
-                return RowPatch {
+                return Prepared::Ready(RowPatch {
                     status,
                     recommendation: Some(rec),
                     measured: Some(measured),
@@ -2997,20 +3122,16 @@ fn optimize_item(
                     output_path: None,
                     command: String::new(),
                     error: None,
-                };
+                });
             }
             Decision::Use(encode) => encode,
         };
-        let mut patch = match execute::optimize_file(
-            tools, settings, &item.path, &item.info, encode, output_dir, cancel,
-        ) {
-            Ok(outcome) => done_patch(outcome),
-            Err(err) => return error_patch(err),
-        };
-        patch.status = status_with_note(&patch.status, encode.label());
-        patch.recommendation = Some(rec);
-        patch.measured = Some(measured);
-        return patch;
+        return Prepared::Encode(EncodePlan {
+            encode,
+            recommendation: Some(rec),
+            measured: Some(measured),
+            measure_webp: false,
+        });
     }
     let encode = execute::effective_encode(
         item.choice,
@@ -3028,7 +3149,7 @@ fn optimize_item(
             } else {
                 "Kept original"
             };
-            return RowPatch {
+            return Prepared::Ready(RowPatch {
                 status: status.to_string(),
                 recommendation: None,
                 measured: None,
@@ -3036,31 +3157,62 @@ fn optimize_item(
                 output_path: None,
                 command: String::new(),
                 error: None,
-            };
+            });
         }
+        Err(err) => return Prepared::Ready(error_patch(err)),
+    };
+    Prepared::Encode(EncodePlan {
+        encode,
+        recommendation: None,
+        measured: None,
+        measure_webp: settings.webp_allowed && matches!(encode, Encode::Jpeg | Encode::Png),
+    })
+}
+
+fn finish_item(
+    tools: &ToolPaths,
+    settings: &Settings,
+    item: &JobItem,
+    file_name: &str,
+    plan: &EncodePlan,
+    output_dir: &Path,
+    cancel: &CancelFlag,
+) -> RowPatch {
+    let final_path = match execute::output_file_path(output_dir, file_name) {
+        Ok(path) => path,
         Err(err) => return error_patch(err),
     };
-    match execute::optimize_file(
-        tools, settings, &item.path, &item.info, encode, output_dir, cancel,
+    let mut patch = match execute::optimize_to(
+        tools,
+        settings,
+        &item.path,
+        &item.info,
+        plan.encode,
+        &final_path,
+        cancel,
     ) {
-        Ok(outcome) => {
-            let mut patch = done_patch(outcome);
-            if settings.webp_allowed && matches!(encode, Encode::Jpeg | Encode::Png) {
-                let mode = model::webp_chip_mode(item.info.has_alpha, settings.webp_lossless);
-                if let Ok(webp_bytes) =
-                    execute::measure_webp(tools, settings, &item.path, &item.info, mode, cancel)
-                {
-                    let compat_bytes = patch.output_bytes.unwrap_or(0);
-                    patch.measured = Some(vec![
-                        (encode, compat_bytes),
-                        (Encode::Webp(mode), webp_bytes),
-                    ]);
-                }
-            }
-            patch
-        }
-        Err(err) => error_patch(err),
+        Ok(outcome) => done_patch(outcome),
+        Err(err) => return error_patch(err),
+    };
+    if plan.recommendation.is_some() {
+        patch.status = status_with_note(&patch.status, plan.encode.label());
+        patch.recommendation = plan.recommendation.clone();
+        patch.measured = plan.measured.clone();
+        return patch;
     }
+    if plan.measure_webp {
+        let mode = model::webp_chip_mode(item.info.has_alpha, settings.webp_lossless);
+        if let Ok(webp_bytes) =
+            execute::measure_webp(tools, settings, &item.path, &item.info, mode, cancel)
+        {
+            let compat_bytes = patch.output_bytes.unwrap_or(0);
+            patch.measured = Some(vec![
+                (plan.encode, compat_bytes),
+                (Encode::Webp(mode), webp_bytes),
+            ]);
+        }
+    }
+    patch
 }
 
 /// Best names the format. A size note from the encode stays on the row.
@@ -3386,6 +3538,17 @@ mod tests {
             status_with_note("Done (resized to 1600x900)", "JPEG"),
             "Done (resized to 1600x900)"
         );
+        let renamed = sample_row("Done (Saved as IMG_0001 (2).jpg)", true, RowChoice::Jpeg);
+        assert!(
+            result_label(&renamed, false, false).contains("Saved as IMG_0001 (2).jpg"),
+            "{}",
+            result_label(&renamed, false, false)
+        );
+        assert!(result_label(&renamed, false, true).contains("Saved as IMG_0001 (2).jpg"));
+        assert_eq!(
+            status_with_note("Done (Saved as IMG_0001 (2).jpg)", "JPEG"),
+            "Done (Saved as IMG_0001 (2).jpg)"
+        );
         assert_eq!(
             row_result(&sample_row("Ready", false, RowChoice::Skip), false),
             "Skip"
@@ -3659,13 +3822,15 @@ mod tests {
             recommendation: None,
             choose_best: true,
         };
-        let patch = optimize_item(
-            &tools,
-            &crate::settings::Settings::default(),
-            &item,
-            &out,
-            &execute::CancelFlag::new(),
-        );
+        let settings = crate::settings::Settings::default();
+        let cancel = execute::CancelFlag::new();
+        let patch = match prepare_item(&tools, &settings, &item, &cancel) {
+            Prepared::Ready(patch) => patch,
+            Prepared::Encode(plan) => {
+                let file_name = execute::output_name(&item.path, plan.encode);
+                finish_item(&tools, &settings, &item, &file_name, &plan, &out, &cancel)
+            }
+        };
         let measured = patch.measured.expect("webp size");
         assert!(measured.iter().any(|(encode, _)| *encode == Encode::Jpeg));
         assert!(measured
