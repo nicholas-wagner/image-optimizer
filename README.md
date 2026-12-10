@@ -13,6 +13,8 @@ Linux / WSL: run `./image-optimizer`. The window opens in **Simple**.
 
 Originals stay untouched. Results land in an `optimized` folder next to the first image. Click a file to compare before and after. The same button stays at the bottom while you scroll.
 
+If two files in one batch would save as the same name, the later one is saved as `name (2)`, then `name (3)`, and that row says `Saved as name (2).jpg`. Running that batch again replaces those files.
+
 **Advanced**, in the header, opens the rest: quality sliders, resize, a custom max size in KB, output folder, metadata, PNG maximum compression, per-file format (Best, JPEG, PNG, WebP, or Skip), add by path, and the command that ran. Check files to change their format together.
 
 **Your settings** appears when a control no longer matches a style. In Advanced, clicking it scrolls the controls into view when a preview would hide them. Picking a style again resets those controls and keeps the output folder. Changing a style, the max size, or a slider brings the button back to **Optimize**.
